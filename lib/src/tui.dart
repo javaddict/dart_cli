@@ -38,8 +38,7 @@ class AnsiSpinner {
     _timer?.cancel();
     _timer = null;
     _console.cursorLeft();
-    _console
-        .eraseCursorToEnd(); // Erase from the cursor position to the end of the line.
+    _console.eraseCursorToEnd(); // Erase from the cursor position to the end of the line.
     _console.showCursor();
   }
 }

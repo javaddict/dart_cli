@@ -69,7 +69,7 @@ class _EnvironmentVariables {
     for (final dir in path.split(pathSeparator)) {
       final candidate = p.absolute(dir, executable);
       final stat = FileStat.statSync(candidate);
-      if (stat.type == FileSystemEntityType.file && stat.mode & 0x49 != 0) {
+      if (stat.type == .file && stat.mode & 0x49 != 0) {
         return candidate;
       }
     }

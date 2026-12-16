@@ -17,8 +17,7 @@ extension Path on String {
   bool isLink() => FileSystemEntity.isLinkSync(this);
 
   /// Whether this exists. A link exists if its target does.
-  bool exists() =>
-      FileSystemEntity.typeSync(this) != FileSystemEntityType.notFound;
+  bool exists() => FileSystemEntity.typeSync(this) != .notFound;
 
   /// Deletes a file, a directory or a link (but not its target), if any.
   void delete() {
@@ -35,11 +34,11 @@ extension Path on String {
   void copyTo(String path) {
     final type = FileSystemEntity.typeSync(this);
     switch (type) {
-      case FileSystemEntityType.file:
+      case .file:
         File(this).copyTo(File(path), checked: true);
-      case FileSystemEntityType.directory:
+      case .directory:
         Directory(this).copyTo(Directory(path), checked: true);
-      case FileSystemEntityType.notFound:
+      case .notFound:
         throw FileSystemException('File or directory not found', this);
       default:
         throw _unsupported(type);
@@ -50,28 +49,28 @@ extension Path on String {
   void moveTo(String path) {
     final type = FileSystemEntity.typeSync(this, followLinks: false);
     switch (type) {
-      case FileSystemEntityType.file:
+      case .file:
         try {
           File(this).renameSync(path);
         } on FileSystemException {
           copyTo(path);
           delete();
         }
-      case FileSystemEntityType.link:
+      case .link:
         try {
           Link(this).renameSync(path);
         } on FileSystemException {
           Link(path).createSync(Link(this).targetSync(), recursive: true);
           delete();
         }
-      case FileSystemEntityType.directory:
+      case .directory:
         try {
           Directory(this).renameSync(path);
         } on FileSystemException {
           Directory(this).copyTo(Directory(path));
           delete();
         }
-      case FileSystemEntityType.notFound:
+      case .notFound:
         throw FileSystemException('File or directory not found', this);
       default:
         throw _unsupported(type);
@@ -81,10 +80,10 @@ extension Path on String {
   void clear() {
     final type = FileSystemEntity.typeSync(this);
     switch (type) {
-      case FileSystemEntityType.file:
-      case FileSystemEntityType.notFound:
+      case .file:
+      case .notFound:
         File(this).clear();
-      case FileSystemEntityType.directory:
+      case .directory:
         Directory(this).clear();
       default:
         throw _unsupported(type);
@@ -195,7 +194,7 @@ extension FileExt on File {
       _creatingParent(
         () => writeAsStringSync(
           s,
-          mode: clearFirst ? FileMode.write : FileMode.append,
+          mode: clearFirst ? .write : .append,
           flush: flush,
         ),
       );
@@ -204,11 +203,11 @@ extension FileExt on File {
     if (!checked) {
       final type = FileSystemEntity.typeSync(path);
       switch (type) {
-        case FileSystemEntityType.file:
+        case .file:
           break;
-        case FileSystemEntityType.notFound:
+        case .notFound:
           throw FileSystemException('File not found', path);
-        case FileSystemEntityType.directory:
+        case .directory:
           throw FileSystemException('Is a directory', path);
         default:
           throw _unsupported(type);
@@ -226,15 +225,12 @@ extension FileExt on File {
   void write(String s, {bool clearFirst = false, bool flush = false}) =>
       _write(s, clearFirst: clearFirst, flush: flush);
 
-  void writeln(
-    String s, {
-    bool clearFirst = false,
-    bool flush = false,
-  }) => _write(
-    '$s${inMsys2 ? '\n' : Platform.lineTerminator}', // I guess we will want to use '\n' in MSYS2
-    clearFirst: clearFirst,
-    flush: flush,
-  );
+  void writeln(String s, {bool clearFirst = false, bool flush = false}) =>
+      _write(
+        '$s${inMsys2 ? '\n' : Platform.lineTerminator}', // I guess we will want to use '\n' in MSYS2
+        clearFirst: clearFirst,
+        flush: flush,
+      );
 
   void flush() => _write('', flush: true);
 
@@ -249,7 +245,7 @@ extension FileExt on File {
       throw FileSystemException('Is a directory', path);
     }
     parent.createSync(recursive: true);
-    final sink = _sinks[key] = openWrite(mode: FileMode.append);
+    final sink = _sinks[key] = openWrite(mode: .append);
     sink.done.whenComplete(() => _sinks.remove(key));
     return sink;
   }
@@ -278,11 +274,11 @@ extension DirectoryExt on Directory {
     if (!checked) {
       final type = FileSystemEntity.typeSync(path);
       switch (type) {
-        case FileSystemEntityType.directory:
+        case .directory:
           break;
-        case FileSystemEntityType.notFound:
+        case .notFound:
           throw FileSystemException('Directory not found', path);
-        case FileSystemEntityType.file:
+        case .file:
           throw FileSystemException('Is a file', path);
         default:
           throw _unsupported(type);
@@ -348,9 +344,9 @@ extension DirectoryExt on Directory {
 
   List<FileSystemEntity> find(String glob) {
     final type = FileSystemEntity.typeSync(path);
-    if (type == FileSystemEntityType.notFound) {
+    if (type == .notFound) {
       throw FileSystemException('Directory not found', path);
-    } else if (type != FileSystemEntityType.directory) {
+    } else if (type != .directory) {
       throw FileSystemException('Is not a directory', path);
     }
     final g = Glob(glob);

@@ -307,7 +307,7 @@ void main() {
       final code = await process.exitCode.timeout(
         const Duration(seconds: 20),
         onTimeout: () {
-          process.kill(ProcessSignal.sigkill);
+          process.kill(.sigkill);
           return -1;
         },
       );
@@ -345,11 +345,7 @@ void main() {
 }
 
 /// Lets a file sink consume strings.
-class _Lines implements StreamConsumer<String> {
-  _Lines(this._sink);
-
-  final IOSink _sink;
-
+class _Lines(final IOSink _sink) implements StreamConsumer<String> {
   @override
   Future<void> addStream(Stream<String> stream) =>
       _sink.addStream(stream.transform(utf8.encoder));
