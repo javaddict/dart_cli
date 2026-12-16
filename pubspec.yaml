@@ -6,7 +6,6 @@ environment:
   sdk: ^3.8.1
 
 dependencies:
-  async:
   dart_console:
   glob:
   path:

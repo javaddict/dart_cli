@@ -15,6 +15,9 @@ class AnsiSpinner {
           : <String>['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
 
   void start() {
+    if (_timer != null) {
+      return;
+    }
     _console.hideCursor();
     stdout.write(' ');
     _timer = Timer.periodic(const Duration(milliseconds: 100), _advance);
@@ -41,6 +44,9 @@ class AnsiSpinner {
   }
 }
 
+/// Asks until the answer is valid.
+///
+/// [options] are matched case-insensitively and returned as they were given.
 String ask(
   String question, {
   List<String> options = const [],
@@ -66,19 +72,25 @@ String ask(
       '${options.isNotEmpty ? '[${detailedOptions.join('/')}] ' : ''}'
       '${defaultAnswer != null ? '($defaultAnswer) ' : ''}',
     );
-    String? answer = stdin.readLineSync();
-    if (answer == null || answer.isEmpty) {
+    final line = stdin.readLineSync();
+    final answer = line?.trim() ?? '';
+    if (answer.isEmpty) {
       if (defaultAnswer != null) {
         return defaultAnswer;
       }
+      if (line == null) {
+        throw StdinException('No more input to answer "$question"');
+      }
+    } else if (options.isEmpty) {
+      if (check == null || check(answer)) {
+        return answer;
+      }
+    } else if (options.contains(answer)) {
+      return answer;
     } else {
-      if (options.isEmpty) {
-        if (check == null || check(answer)) {
-          return answer.trim();
-        }
-      } else {
-        if (options.any((o) => o.toLowerCase() == answer.toLowerCase())) {
-          return answer.trim();
+      for (final option in options) {
+        if (option.toLowerCase() == answer.toLowerCase()) {
+          return option;
         }
       }
     }
