@@ -265,6 +265,17 @@ void main() {
       expect(at('b/dir/g').readLines(), ['y']);
     });
 
+    test('keeps relative links to the outside working', () {
+      at('ext/g').write('y');
+      Link(at('a/l')).createSync('../ext/g', recursive: true);
+      at('a').copyTo(at('x/y/b'));
+      expect(at('x/y/b/l').isLink(), isTrue);
+      expect(at('x/y/b/l').readLines(), ['y']);
+      at('a').copyTo(at('c'), keepLinks: false);
+      expect(at('c/l').isLink(), isFalse);
+      expect(at('c/l').readLines(), ['y']);
+    });
+
     test('rejects a file or itself as the destination', () {
       at('a/f').write('x');
       at('file').write('x');

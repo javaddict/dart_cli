@@ -31,13 +31,16 @@ extension Path on String {
   List<String> readLines() => File(this).readAsLinesSync();
 
   /// Copies a file or a directory. If this is a link, copies its target.
-  void copyTo(String path) {
+  ///
+  /// See [DirectoryExt.copyTo] for [keepLinks].
+  void copyTo(String path, {bool keepLinks = true}) {
     final type = FileSystemEntity.typeSync(this);
     switch (type) {
       case .file:
         File(this).copyTo(File(path), checked: true);
       case .directory:
-        Directory(this).copyTo(Directory(path), checked: true);
+        Directory(this)
+            .copyTo(Directory(path), keepLinks: keepLinks, checked: true);
       case .notFound:
         throw FileSystemException('File or directory not found', this);
       default:
@@ -263,9 +266,10 @@ String _resolve(String path) {
 extension DirectoryExt on Directory {
   /// Copies the content of this directory into [directory].
   ///
-  /// Links are copied as links, and absolute ones to something in this
-  /// directory are changed to point to its copy. If [keepLinks] is false, links
-  /// to something outside this directory are replaced by what they point to.
+  /// Links are copied as links. Absolute ones to something in this directory
+  /// are changed to point to its copy, and relative ones to something outside
+  /// become absolute. If [keepLinks] is false, links to something outside this
+  /// directory are replaced by what they point to.
   void copyTo(
     Directory directory, {
     bool keepLinks = true,
@@ -300,6 +304,11 @@ extension DirectoryExt on Directory {
       var target = link.targetSync();
       if (isAbsolute(target) && isWithin(path, target)) {
         target = absolute(directory.path, relative(target, from: path));
+      } else if (isRelative(target) && link.path.exists()) {
+        final resolved = link.resolveSymbolicLinksSync();
+        if (!isInside(resolved)) {
+          target = resolved;
+        }
       }
       if (newPath.isLink() || newPath.isFile()) {
         newPath.delete();
