@@ -23,10 +23,17 @@ class _EnvironmentVariables {
   Map<String, String?> get _overrides =>
       Zone.current[_overridesKey] as Map<String, String?>? ?? _rootOverrides;
 
-  String? operator [](String key) =>
-      _overrides.containsKey(key) ? _overrides[key] : _inherited[key];
+  // Names are case-insensitive on Windows, where [_inherited] has them in
+  // upper case.
+  String _normalize(String key) => Platform.isWindows ? key.toUpperCase() : key;
+
+  String? operator [](String key) {
+    key = _normalize(key);
+    return _overrides.containsKey(key) ? _overrides[key] : _inherited[key];
+  }
 
   void operator []=(String key, String value) {
+    key = _normalize(key);
     if (_inherited[key] != value) {
       _overrides[key] = value;
     } else {
@@ -35,6 +42,7 @@ class _EnvironmentVariables {
   }
 
   void unset(String key) {
+    key = _normalize(key);
     if (_inherited.containsKey(key)) {
       _overrides[key] = null;
     } else {
@@ -100,9 +108,16 @@ String? get _workingDirectory => Zone.current[_workingDirectoryKey] as String?;
 
 /// Runs [toDo] with [path] as the default working directory of commands.
 ///
-/// This doesn't affect file operations. [toDo] can be asynchronous, see [set].
+/// A relative [path] is relative to the current default, and so is the `at` of
+/// commands. This doesn't affect file operations. [toDo] can be asynchronous,
+/// see [set].
 T cd<T>(String path, T Function() toDo) =>
-    runZoned(toDo, zoneValues: {_workingDirectoryKey: path});
+    runZoned(toDo, zoneValues: {_workingDirectoryKey: _directoryFor(path)});
+
+String? _directoryFor(String? at) => switch ((_workingDirectory, at)) {
+  (final current?, final at?) => p.join(current, at),
+  (final current, final at) => at ?? current,
+};
 
 final Stream<List<int>> _stdin = stdin.asBroadcastStream();
 
@@ -118,6 +133,10 @@ List<String> _inShell(String command) => [
   _shellIsCmd ? '/c' : '-c',
   command,
 ];
+
+// The commands built into cmd.exe use the system encoding.
+Encoding _encoding(bool runInShell) =>
+    runInShell && Platform.isWindows && _shellIsCmd ? systemEncoding : _utf8;
 
 void _checkNotEmpty(List<String> command) {
   if (command.isEmpty) {
@@ -136,19 +155,88 @@ ProcessResult _run(
   final r = Process.runSync(
     env._locate(executable),
     arguments,
-    workingDirectory: at ?? _workingDirectory,
+    workingDirectory: _directoryFor(at),
     environment: env._toMap(),
     includeParentEnvironment: env._inheritable,
     stdoutEncoding: encoding,
     stderrEncoding: encoding,
   );
   if (showMessages && r.stdout != '') {
-    stdout.writeln(r.stdout);
+    stdout.write(r.stdout);
   }
   if (showMessages && r.stderr != '') {
-    stderr.writeln(r.stderr);
+    stderr.write(r.stderr);
   }
   return r;
+}
+
+/// Passes [sources] on to one consumer, or just reads them if it is null.
+class _Output {
+  late final StreamController<String> _controller;
+  late final Future<void> _done;
+  int _open;
+
+  _Output(List<Stream<String>> sources, StreamConsumer<String>? consumer)
+    : _open = sources.length {
+    final subscriptions = <StreamSubscription<String>>[];
+    _controller = StreamController(
+      sync: true,
+      onPause: () {
+        for (final s in subscriptions) {
+          s.pause();
+        }
+      },
+      onResume: () {
+        for (final s in subscriptions) {
+          s.resume();
+        }
+      },
+      onCancel: () => Future.wait([for (final s in subscriptions) s.cancel()]),
+    );
+    for (final source in sources) {
+      subscriptions.add(
+        source.listen(
+          _controller.add,
+          onError: _controller.addError,
+          onDone: () {
+            if (--_open == 0) {
+              _controller.close();
+            }
+          },
+        ),
+      );
+    }
+    _done = consumer == null
+        ? _controller.stream.drain<void>()
+        : _controller.stream.pipe(consumer);
+    // Errors are reported by [finish].
+    _done.ignore();
+  }
+
+  /// Waits for the consumer after the process has exited.
+  ///
+  /// A background process may have inherited stdout or stderr and keep it open,
+  /// so gives up after waiting for 2 seconds in total for the sources. The time
+  /// the consumer takes doesn't count.
+  Future<void> finish() async {
+    const interval = Duration(milliseconds: 50);
+    var remaining = const Duration(seconds: 2);
+    final givenUp = Completer<void>();
+    final timer = Timer.periodic(interval, (timer) {
+      if (_open > 0 && !_controller.isPaused) {
+        remaining -= interval;
+        if (remaining <= Duration.zero) {
+          timer.cancel();
+          givenUp.complete();
+        }
+      }
+    });
+    try {
+      await Future.any([_done, givenUp.future]);
+    } finally {
+      timer.cancel();
+    }
+  }
 }
 
 Future<ProcessResult> _start(
@@ -166,37 +254,38 @@ Future<ProcessResult> _start(
   final process = await Process.start(
     env._locate(executable),
     arguments,
-    workingDirectory: at ?? _workingDirectory,
+    workingDirectory: _directoryFor(at),
     environment: env._toMap(),
     includeParentEnvironment: env._inheritable,
   );
 
-  Future<void> consume(
-    Stream<List<int>> source,
-    IOSink console,
-    StreamConsumer<String>? redirect,
-    StringBuffer buffer,
-  ) {
-    final messages = source.transform(encoding.decoder).map((s) {
-      if (showMessages) {
-        console.write(s);
-      }
-      if (saveMessages) {
-        buffer.write(s);
-      }
-      return s;
-    });
-    return redirect == null ? messages.drain() : messages.pipe(redirect);
-  }
-
   final outBuf = StringBuffer();
   final errBuf = StringBuffer();
-  final consumed = Future.wait([
-    consume(process.stdout, stdout, redirectMessages.$1, outBuf),
-    consume(process.stderr, stderr, redirectMessages.$2, errBuf),
-  ]);
-  // Errors are reported when this is awaited below.
-  consumed.ignore();
+  Stream<String> read(
+    Stream<List<int>> source,
+    IOSink console,
+    StringBuffer buffer,
+  ) => source.transform(encoding.decoder).map((s) {
+    if (showMessages) {
+      console.write(s);
+    }
+    if (saveMessages) {
+      buffer.write(s);
+    }
+    return s;
+  });
+
+  final out = read(process.stdout, stdout, outBuf);
+  final err = read(process.stderr, stderr, errBuf);
+  final (outTo, errTo) = redirectMessages;
+  final outputs = outTo != null && identical(outTo, errTo)
+      ? [
+          _Output([out, err], outTo),
+        ]
+      : [
+          _Output([out], outTo),
+          _Output([err], errTo),
+        ];
 
   // It's not an error if the process exits without reading all its input.
   process.stdin.done.ignore();
@@ -213,12 +302,8 @@ Future<ProcessResult> _start(
 
   final exitCode = await process.exitCode;
   await forwarding?.cancel();
-  // The last messages can arrive after the exit code. Don't wait forever
-  // because a background process may have inherited stdout or stderr.
-  await consumed.timeout(
-    const Duration(seconds: 2),
-    onTimeout: () => const <void>[],
-  );
+  // The last messages can arrive after the exit code.
+  await Future.wait([for (final output in outputs) output.finish()]);
   return ProcessResult(
     process.pid,
     exitCode,
@@ -249,6 +334,10 @@ extension CommandParts on List<String> {
 
   /// Standard input of the process is [input], followed by what this process
   /// receives if [interactive] is true.
+  ///
+  /// The output goes to [redirectMessages] as well, which can be the same
+  /// consumer for both stdout and stderr. This waits until they are done, but not
+  /// for background processes that keep stdout or stderr open.
   ///
   /// Use of [interactive] with true must explicitly terminate itself at the end
   /// of [main]. (https://github.com/dart-lang/sdk/issues/45098)
@@ -295,9 +384,6 @@ extension CommandParts on List<String> {
           : map((s) => "'${s.replaceAll("'", "'\"'\"'")}'").join(' '),
     );
   }
-
-  Encoding _encoding(bool runInShell) =>
-      runInShell && Platform.isWindows ? systemEncoding : _utf8;
 }
 
 extension Command on String {
@@ -307,14 +393,15 @@ extension Command on String {
     bool? showMessages,
     bool? runInShell,
   }) {
+    runInShell ??= defaultRunInShell;
     if (showCommand ?? defaultShowCommand) {
       stdout.writeln(this);
     }
     return _run(
-      _toCommand(runInShell ?? defaultRunInShell),
+      _toCommand(runInShell),
       at: at,
       showMessages: showMessages ?? defaultShowMessages,
-      encoding: _utf8,
+      encoding: _encoding(runInShell),
     );
   }
 
@@ -332,18 +419,19 @@ extension Command on String {
     bool interactive = false,
     bool? runInShell,
   }) async {
+    runInShell ??= defaultRunInShell;
     if (showCommand ?? defaultShowCommand) {
       stdout.writeln(this);
     }
     return _start(
-      _toCommand(runInShell ?? defaultRunInShell),
+      _toCommand(runInShell),
       at: at,
       showMessages: showMessages ?? defaultShowMessages,
       saveMessages: saveMessages,
       redirectMessages: redirectMessages,
       input: input,
       interactive: interactive,
-      encoding: _utf8,
+      encoding: _encoding(runInShell),
     );
   }
 

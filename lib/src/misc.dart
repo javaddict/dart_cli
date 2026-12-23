@@ -32,11 +32,12 @@ String get scriptPath {
   return p;
 }
 
-final pwd = Directory.current.path;
+// These are not cached, because the first use may be inside [set].
+String get pwd => Directory.current.path;
 
-final home = env['HOME'] ?? env['USERPROFILE'] ?? '';
+String get home => env['HOME'] ?? env['USERPROFILE'] ?? '';
 
-final inMsys2 = Platform.isWindows && env['SHELL'] != null;
+final inMsys2 = Platform.isWindows && Platform.environment.containsKey('SHELL');
 
 final _cachedRegExps = <String, RegExp>{};
 

@@ -14,8 +14,9 @@ class AnsiSpinner {
           ? <String>[r'-', r'\', r'|', r'/']
           : <String>['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
 
+  /// Does nothing if stdout is not a terminal.
   void start() {
-    if (_timer != null) {
+    if (_timer != null || !stdout.hasTerminal) {
       return;
     }
     _console.hideCursor();
@@ -35,6 +36,9 @@ class AnsiSpinner {
   }
 
   void stop() {
+    if (_timer == null) {
+      return;
+    }
     _timer?.cancel();
     _timer = null;
     _console.cursorLeft();
@@ -46,6 +50,7 @@ class AnsiSpinner {
 /// Asks until the answer is valid.
 ///
 /// [options] are matched case-insensitively and returned as they were given.
+/// [check] applies to every answer but [defaultAnswer].
 String ask(
   String question, {
   List<String> options = const [],
@@ -80,18 +85,16 @@ String ask(
       if (line == null) {
         throw StdinException('No more input to answer "$question"');
       }
-    } else if (options.isEmpty) {
-      if (check == null || check(answer)) {
-        return answer;
-      }
-    } else if (options.contains(answer)) {
-      return answer;
     } else {
-      for (final option in options) {
-        if (option.toLowerCase() == answer.toLowerCase()) {
-          return option;
-        }
+      final accepted = options.isEmpty || options.contains(answer)
+          ? answer
+          : options
+                .where((o) => o.toLowerCase() == answer.toLowerCase())
+                .firstOrNull;
+      if (accepted != null && (check == null || check(accepted))) {
+        return accepted;
       }
+      stdout.writeln('Invalid answer: $answer');
     }
   }
 }

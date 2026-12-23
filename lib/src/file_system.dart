@@ -9,6 +9,14 @@ import 'process.dart';
 UnsupportedError _unsupported(FileSystemEntityType type) =>
     UnsupportedError('Unsupported file system entity type: $type');
 
+/// The error of renaming to another file system: ERROR_NOT_SAME_DEVICE or EXDEV.
+final _crossDeviceError = Platform.isWindows ? 17 : 18;
+
+final _variableRegExp = RegExp(r'\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})');
+
+String _expandVariables(String s) =>
+    s.replaceAllMapped(_variableRegExp, (m) => env[m[1] ?? m[2]!] ?? '');
+
 extension Path on String {
   bool isDirectory() => FileSystemEntity.isDirectorySync(this);
 
@@ -49,34 +57,56 @@ extension Path on String {
   }
 
   /// Moves a file, a directory or a link (but not its target).
+  ///
+  /// Creates the parent directory if needed. An existing file is replaced, but
+  /// a directory that is not empty is not.
   void moveTo(String path) {
     final type = FileSystemEntity.typeSync(this, followLinks: false);
+    final void Function() rename;
+    final void Function() copy;
     switch (type) {
       case .file:
-        try {
-          File(this).renameSync(path);
-        } on FileSystemException {
-          copyTo(path);
-          delete();
-        }
+        rename = () => File(this).renameSync(path);
+        copy = () => copyTo(path);
       case .link:
-        try {
-          Link(this).renameSync(path);
-        } on FileSystemException {
-          Link(path).createSync(Link(this).targetSync(), recursive: true);
-          delete();
-        }
+        rename = () => Link(this).renameSync(path);
+        copy = () => Link(path).createSync(Link(this).targetSync());
       case .directory:
-        try {
-          Directory(this).renameSync(path);
-        } on FileSystemException {
-          Directory(this).copyTo(Directory(path));
-          delete();
+        if (isWithin(
+          Directory(this).resolveSymbolicLinksSync(),
+          _resolve(path),
+        )) {
+          throw FileSystemException(
+            'Cannot move a directory into itself',
+            path,
+          );
         }
+        rename = () => Directory(this).renameSync(path);
+        copy = () => copyTo(path);
       case .notFound:
         throw FileSystemException('File or directory not found', this);
       default:
         throw _unsupported(type);
+    }
+    try {
+      File(path)._creatingParent(rename);
+    } on FileSystemException catch (e) {
+      if (e.osError?.errorCode != _crossDeviceError) {
+        rethrow;
+      }
+      // Treat an existing destination like renaming does.
+      if (type == .directory) {
+        if (path.isLink() ||
+            path.isFile() ||
+            path.isDirectory() &&
+                Directory(path).listSync(followLinks: false).isNotEmpty) {
+          throw FileSystemException('Destination already exists', path);
+        }
+      } else if (path.isLink() || type == .link && path.isFile()) {
+        path.delete();
+      }
+      copy();
+      delete();
     }
   }
 
@@ -147,14 +177,23 @@ extension Path on String {
 
   String get parent => dirname(this);
 
-  /// Lets the shell expand variables and a leading `~`.
+  /// Expands `$NAME`, `${NAME}` and a leading `~` using [env].
+  ///
+  /// Unset variables become empty. Nothing else is special, in particular no
+  /// command is substituted. In MSYS2, the result is a Windows path.
   String evaluate() {
-    final path = this == '~' || startsWith('~/')
-        ? '\$HOME${substring(1)}'
-        : this;
-    return '${inMsys2 ? 'cygpath -w' : 'echo'} "$path"'
-        .run(showCommand: false, showMessages: false, runInShell: true)
-        .output;
+    final expanded = this == '~' || startsWith('~/')
+        ? home + _expandVariables(substring(1))
+        : _expandVariables(this);
+    if (!inMsys2 || expanded.isEmpty) {
+      return expanded;
+    }
+    return [
+      'cygpath',
+      '-w',
+      '--',
+      expanded,
+    ].run(showCommand: false, showMessages: false, runInShell: false).output;
   }
 }
 
@@ -238,6 +277,9 @@ extension FileExt on File {
   void flush() => _write('', flush: true);
 
   /// A sink appending to this file, shared until it is closed.
+  ///
+  /// Errors are reported only by [IOSink.close], [IOSink.flush] and
+  /// [IOSink.done], so await one of them.
   IOSink get async {
     final key = normalize(absolute(path));
     final opened = _sinks[key];
@@ -249,7 +291,9 @@ extension FileExt on File {
     }
     parent.createSync(recursive: true);
     final sink = _sinks[key] = openWrite(mode: .append);
-    sink.done.whenComplete(() => _sinks.remove(key));
+    // This future is another one than [sink.done], and would report its error
+    // again.
+    sink.done.whenComplete(() => _sinks.remove(key)).ignore();
     return sink;
   }
 }
@@ -266,10 +310,13 @@ String _resolve(String path) {
 extension DirectoryExt on Directory {
   /// Copies the content of this directory into [directory].
   ///
-  /// Links are copied as links. Absolute ones to something in this directory
-  /// are changed to point to its copy, and relative ones to something outside
-  /// become absolute. If [keepLinks] is false, links to something outside this
-  /// directory are replaced by what they point to.
+  /// Links are copied as links. Those to something in this directory point to
+  /// its copy, and relative ones to something outside become absolute. If
+  /// [keepLinks] is false, links to something outside this directory are
+  /// replaced by what they point to, except that a link to a directory being
+  /// copied becomes a link to its copy.
+  ///
+  /// Links existing in [directory] are replaced instead of followed.
   void copyTo(
     Directory directory, {
     bool keepLinks = true,
@@ -291,57 +338,109 @@ extension DirectoryExt on Directory {
     if (directory.path.exists() && !directory.path.isDirectory()) {
       throw FileSystemException('Is not a directory', directory.path);
     }
+    bool contains(String dir, String path) =>
+        path == dir || isWithin(dir, path);
     final root = resolveSymbolicLinksSync();
-    bool isInside(String path) => path == root || isWithin(root, path);
-    if (isInside(_resolve(directory.path))) {
-      throw FileSystemException(
-        'Cannot copy a directory into itself',
-        directory.path,
-      );
-    }
+    final destination = _resolve(directory.path);
 
-    void copyLink(Link link, String newPath) {
-      var target = link.targetSync();
-      if (isAbsolute(target) && isWithin(path, target)) {
-        target = absolute(directory.path, relative(target, from: path));
-      } else if (isRelative(target) && link.path.exists()) {
-        final resolved = link.resolveSymbolicLinksSync();
-        if (!isInside(resolved)) {
-          target = resolved;
+    String targetOfCopy(Link link) {
+      final target = link.targetSync();
+      String inCopy(String path, String from) =>
+          normalize(absolute(directory.path, relative(path, from: from)));
+
+      if (isAbsolute(target)) {
+        for (final from in [normalize(absolute(path)), root]) {
+          if (contains(from, target)) {
+            return inCopy(target, from);
+          }
+        }
+        return target;
+      }
+
+      final resolved = link.path.exists()
+          ? link.resolveSymbolicLinksSync()
+          : null;
+      if (resolved != null && !contains(root, resolved)) {
+        return resolved;
+      }
+      final parent = link.parent.resolveSymbolicLinksSync();
+      if (!contains(root, parent)) {
+        // Found by following a link to the outside.
+        return resolved == null ? target : inCopy(resolved, root);
+      }
+      // A target such as "../../root/file" leaves this directory and comes
+      // back, which doesn't work in the copy.
+      final ups = split(normalize(target)).takeWhile((s) => s == '..').length;
+      final depth = parent == root
+          ? 0
+          : split(relative(parent, from: root)).length;
+      if (ups > depth) {
+        final inside = resolved ?? normalize(join(parent, target));
+        if (contains(root, inside)) {
+          return relative(inside, from: parent);
         }
       }
-      if (newPath.isLink() || newPath.isFile()) {
-        newPath.delete();
-      }
-      Link(newPath).createSync(target);
+      return target;
     }
 
-    void copy(Directory from, Directory to) {
-      to.createSync(recursive: true);
+    void createLink(String path, String target) {
+      if (path.isLink() || path.isFile()) {
+        path.delete();
+      }
+      Link(path).createSync(target);
+    }
+
+    void copyFile(String from, String to) {
+      // Otherwise the target of the link would be overwritten.
+      if (to.isLink()) {
+        to.delete();
+      }
+      File(from).copySync(to);
+    }
+
+    // [copying] maps the directories being copied to their copies.
+    void copy(Directory from, String to, Map<String, String> copying) {
+      final source = from.resolveSymbolicLinksSync();
+      final existing = copying[source];
+      if (existing != null) {
+        createLink(to, relative(existing, from: dirname(to)));
+        return;
+      }
+      if (contains(source, destination)) {
+        throw FileSystemException(
+          'Cannot copy a directory into itself',
+          directory.path,
+        );
+      }
+      if (copying.isNotEmpty && to.isLink()) {
+        to.delete();
+      }
+      Directory(to).createSync(recursive: true);
+      final nowCopying = {...copying, source: to};
       // By default, links are listed as what they point to.
       for (final entity in from.listSync(followLinks: false)) {
-        final newPath = join(to.path, basename(entity.path));
+        final newPath = join(to, basename(entity.path));
         switch (entity) {
           case Directory():
-            copy(entity, Directory(newPath));
+            copy(entity, newPath, nowCopying);
           case Link()
               when !keepLinks &&
                   entity.path.exists() &&
-                  !isInside(entity.resolveSymbolicLinksSync()):
+                  !contains(root, entity.resolveSymbolicLinksSync()):
             if (entity.path.isDirectory()) {
-              copy(Directory(entity.path), Directory(newPath));
+              copy(Directory(entity.path), newPath, nowCopying);
             } else {
-              File(entity.path).copySync(newPath);
+              copyFile(entity.path, newPath);
             }
           case Link():
-            copyLink(entity, newPath);
+            createLink(newPath, targetOfCopy(entity));
           case File():
-            entity.copySync(newPath);
+            copyFile(entity.path, newPath);
         }
       }
     }
 
-    copy(this, directory);
+    copy(this, directory.path, {});
   }
 
   void clear() {

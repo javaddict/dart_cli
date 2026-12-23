@@ -10,3 +10,9 @@ void main() async {
   'build/log.txt'.write(r.outputs.join('\n'), clearFirst: true);
 }
 ```
+
+With `runInShell: true`, commands are run by the shell in `$SHELL`, so stick to
+syntax that all shells you use understand.
+
+Some top-level names, such as `set`, `create` and `delete`, are common. If they
+conflict with yours, import this library with `hide` or `as`.

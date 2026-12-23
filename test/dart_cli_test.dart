@@ -76,6 +76,32 @@ void main() {
       expect(File(at('out')).readAsStringSync(), 'hi\n');
     });
 
+    test('waits for a slow consumer', () async {
+      final consumer = _Slow(const Duration(milliseconds: 2500));
+      await 'echo hi'.running(redirectMessages: (consumer, null));
+      expect(consumer.received.toString(), 'hi\n');
+    });
+
+    test('redirects stdout and stderr to the same consumer', () async {
+      final out = _Lines(File(at('out')).openWrite());
+      final r = await 'echo a; echo b >&2'.running(
+        runInShell: true,
+        saveMessages: true,
+        redirectMessages: (out, out),
+      );
+      expect(at('out').readLines(), unorderedEquals(['a', 'b']));
+      expect((r.output, r.error), ('a', 'b'));
+    });
+
+    test('reports an error of the consumer', () async {
+      await expectLater(
+        'echo a'.running(redirectMessages: (_Failing(), null)),
+        throwsStateError,
+      );
+      // An unhandled error would fail this test.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+
     test('does not wait for a background process', () async {
       final watch = Stopwatch()..start();
       final r = await 'sleep 8 & echo hi'.running(
@@ -129,6 +155,15 @@ void main() {
       expect('pwd'.run().output, before);
     });
 
+    test('combines relative paths', () {
+      at('a/b').createDir();
+      cd(at('a'), () {
+        expect(cd('b', () => 'pwd'.run().output), at('a/b'));
+        expect('pwd'.run(at: 'b').output, at('a/b'));
+        expect('pwd'.run(at: dir).output, dir);
+      });
+    });
+
     test('stays in effect for an asynchronous body only', () async {
       final before = 'pwd'.run().output;
       final inside = cd(dir, () async {
@@ -178,6 +213,15 @@ void main() {
       expect(() => dir.async, throwsA(isA<FileSystemException>()));
     });
 
+    test('async reports an error only once', () async {
+      at('f').create();
+      ['chmod', '000', at('f')].run();
+      final sink = at('f').async..write('a');
+      // An unhandled error would fail this test.
+      await expectLater(sink.close(), throwsA(isA<FileSystemException>()));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+
     test('delete removes links but not their targets', () {
       at('t/f').write('x');
       Link(at('dir')).createSync(at('t'));
@@ -214,6 +258,16 @@ void main() {
       expect(at('broken').isLink(), isFalse);
     });
 
+    test('moveTo does not merge directories', () {
+      at('a/f').write('new');
+      at('b/f').write('old');
+      final fails = throwsA(isA<FileSystemException>());
+      expect(() => at('a').moveTo(at('b')), fails);
+      expect(() => at('a').moveTo(at('a/in/it')), fails);
+      expect(at('a').find('**'), [at('a/f')]);
+      expect(at('b/f').readLines(), ['old']);
+    });
+
     test('find matches relative paths', () {
       at('a/x.log').write('');
       at('a/b/y.log').write('');
@@ -232,6 +286,18 @@ void main() {
       expect('~'.evaluate(), home);
       expect(r'$HOME/a'.evaluate(), '$home/a');
       expect(''.evaluate(), '');
+      expect(r'${HOME}x/$DART_CLI_X.'.evaluate(), '${home}x/.');
+      for (final s in [
+        r'$(echo x)',
+        '`echo x`',
+        'a"; echo x; "',
+        r'a\tb',
+        '-n',
+      ]) {
+        expect(s.evaluate(), s);
+      }
+      set({'HOME': '/x'}, () => expect('~/a'.evaluate(), '/x/a'));
+      expect(home, isNot('/x'));
     });
   });
 
@@ -274,6 +340,46 @@ void main() {
       at('a').copyTo(at('c'), keepLinks: false);
       expect(at('c/l').isLink(), isFalse);
       expect(at('c/l').readLines(), ['y']);
+    });
+
+    test('keeps links to the root and those that leave and return', () {
+      at('a/f').write('x');
+      Link(at('a/root')).createSync(at('a'));
+      Link(at('a/s/back')).createSync('../../a/f', recursive: true);
+      at('a').copyTo(at('x/b'));
+      expect(Link(at('x/b/root')).targetSync(), at('x/b'));
+      expect(Link(at('x/b/s/back')).targetSync(), '../f');
+    });
+
+    test('replaces links in the destination', () {
+      at('ext/f').write('old');
+      at('a/f').write('new');
+      at('a/d/f').write('new');
+      Link(at('b/f')).createSync(at('ext/f'), recursive: true);
+      Link(at('b/d')).createSync(at('ext'));
+      at('a').copyTo(at('b'));
+      expect(at('ext/f').readLines(), ['old']);
+      expect(at('b/f').readLines(), ['new']);
+      expect(at('b/d').isLink(), isFalse);
+      expect(at('b/d/f').readLines(), ['new']);
+    });
+
+    test('with keepLinks: false ends for cycles outside', () {
+      at('ext/sub/g').write('y');
+      Link(at('ext/self')).createSync('.');
+      Link(at('ext/sub/up')).createSync('..');
+      Link(at('a/dir')).createSync(at('ext'), recursive: true);
+      at('a').copyTo(at('b'), keepLinks: false);
+      expect(at('b/dir').isLink(), isFalse);
+      expect(Link(at('b/dir/self')).targetSync(), '.');
+      expect(Link(at('b/dir/sub/up')).targetSync(), '..');
+      expect(at('b/dir/sub/g').readLines(), ['y']);
+      // The destination is in a directory to be copied.
+      expect(
+        () => at('a').copyTo(at('ext/b'), keepLinks: false),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(at('ext/b/dir').exists(), isFalse);
     });
 
     test('rejects a file or itself as the destination', () {
@@ -337,6 +443,30 @@ void main() {
       expect(r.stdout, contains('=y'));
     });
 
+    test('ask applies check to options', () async {
+      const body =
+          r"print('=${ask('q', options: ['y', 'n'], check: (s) => s == 'n')}');";
+      final r = await dart('ask.dart', body, 'Y\nN\n');
+      expect(r.stdout, contains('Invalid answer: Y'));
+      expect(r.stdout, contains('=n'));
+    });
+
+    test('run shows messages as they are', () async {
+      const body = "'echo hi'.run(showCommand: false);";
+      expect((await dart('run.dart', body, '')).stdout, 'hi\n');
+    });
+
+    test('home does not keep a temporary value', () async {
+      const body = "set({'HOME': '/x'}, () => print(home)); print(home);";
+      final r = await dart('home.dart', body, '');
+      expect(r.outputs, ['/x', home]);
+    });
+
+    test('the spinner writes nothing if there is no terminal', () async {
+      const body = 'AnsiSpinner()..stop()..start()..stop();';
+      expect((await dart('spinner.dart', body, '')).stdout, '');
+    });
+
     test('interactive forwards stdin until it ends', () async {
       final r = await dart(
         'cat.dart',
@@ -353,6 +483,33 @@ void main() {
       expect(r.stderr, contains('StdinException'));
     });
   });
+}
+
+/// Takes [_delay] for every string.
+class _Slow(final Duration _delay) implements StreamConsumer<String> {
+  final received = StringBuffer();
+
+  @override
+  Future<void> addStream(Stream<String> stream) async {
+    await for (final s in stream) {
+      await Future<void>.delayed(_delay);
+      received.write(s);
+    }
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+class _Failing implements StreamConsumer<String> {
+  @override
+  Future<void> addStream(Stream<String> stream) async {
+    await stream.first;
+    throw StateError('');
+  }
+
+  @override
+  Future<void> close() async {}
 }
 
 /// Lets a file sink consume strings.

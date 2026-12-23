@@ -1,17 +1,17 @@
 name: dart_cli
 description: Helpers for writing command-line scripts in Dart.
-version: 1.0.0
+version: 2.0.0
 
 environment:
   sdk: ^3.14.0
 
 dependencies:
-  dart_console:
-  glob:
-  path:
-  process_run:
-  uuid:
+  dart_console: ^5.1.2
+  glob: ^2.2.0
+  path: ^1.9.1
+  process_run: ^1.4.4+3
+  uuid: ^4.7.0
 
 dev_dependencies:
-  lints:
-  test:
+  lints: ^6.1.0
+  test: ^1.34.0
